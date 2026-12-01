@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 LABEL org.opencontainers.image.title="tesla_mtc" \
       org.opencontainers.image.description="Submit Tesla Supercharger sessions to MultiTankCard (MTC) for reimbursement" \
