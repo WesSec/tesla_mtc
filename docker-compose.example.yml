@@ -22,3 +22,8 @@ services:
     volumes:
       # Create this file first (it may be empty), otherwise Docker creates a folder instead
       - ./skip.txt:/app/skip.txt:ro
+      # Keeps the newest Tesla refresh token when the container is recreated
+      - tesla_data:/app/data
+
+volumes:
+  tesla_data:

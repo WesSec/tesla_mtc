@@ -9,6 +9,7 @@ tmp.py
 submitted/*
 extracted_pdfs/*
 skip.txt
+data/
 
 # Created by https://www.toptal.com/developers/gitignore/api/visualstudiocode,python,windows,venv
 # Edit at https://www.toptal.com/developers/gitignore?templates=visualstudiocode,python,windows,venv

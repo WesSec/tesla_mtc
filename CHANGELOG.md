@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The web interface refreshes the Tesla token when it was not used for 7 days (`TESLA_REFRESH_DAYS`),
+  so it does not expire unused. It warns on the page and in `/status` (`tesla_token`) when that fails.
+- When Tesla replaces the refresh token, the newest one is saved and used by the next run. Existing
+  Docker setups need the `tesla_data:/app/data` volume from `docker-compose.example.yml` to keep it
+  when the container is recreated.
+- A clear message when Tesla rejects the refresh token.
 - A workflow that publishes a ready-made Docker image to `ghcr.io/wessec/tesla_mtc` for amd64 and
   arm64 (for example a Raspberry Pi or an ARM-based NAS) with every release, after a smoke test.
 

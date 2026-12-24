@@ -1,6 +1,7 @@
 # Secrets and personal files are passed in at runtime, never baked into the image
 .env
 skip.txt
+data/
 logs/
 
 .git/

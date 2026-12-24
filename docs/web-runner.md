@@ -200,6 +200,7 @@ tesla_mtc's own settings in `.env` keep working. The most relevant ones here:
 - `MAX_SESSIONS`: the default number of sessions in the picker.
 - `MAX_SESSION_AGE_DAYS`: when sessions get **Check by hand**.
 - `MTC_MAX_RECORDS`: how many MTC transactions the duplicate check reads.
+- `TESLA_REFRESH_DAYS`: refresh the Tesla token when it was not used for this many days (default 7, `0` switches it off). Nothing is sent to MTC. The page shows a warning when it fails. Keep the `tesla_data:/app/data` volume from the example compose file: without it, a refreshed token is lost when the container is recreated.
 - `UNKNOWN_COUNTRY_ACTION`: the example compose file sets this to `SKIP`, since nobody can answer questions inside a container.
 
 A custom MTC logo can be shown in the header: place `mtc-logo.svg`, `.png` or `.webp` in the `web` folder and restart.
@@ -253,8 +254,10 @@ sensor:
 ```json
 {"running": false, "mode": "DRY", "max_sessions": 5, "finished": "2026-10-14T10:41:35+02:00", "ok": true,
  "sessions": 5, "submitted": 0, "would_submit": 2, "duplicates": 2, "too_old": 1, "failed": 0,
- "amount_would_submit": 34.72, "allow_live": true}
+ "amount_would_submit": 34.72, "allow_live": true, "tesla_token": "ok"}
 ```
+
+`tesla_token` is `ok`, `failed` (could not be refreshed, tried again automatically), `rejected` (a new refresh token is needed) or `null` (not checked yet).
 
 Submitting through the API needs `RUNNER_ALLOW_LIVE=true` and skips the confirmation. Be careful with automations that submit without you checking a test run first.
 
