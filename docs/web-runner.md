@@ -274,7 +274,7 @@ Your `.env`, `skip.txt` and compose file stay as they are.
 
 If you build the image yourself: `git pull` (or extract the new release over the old folder, keeping `.env`, `skip.txt` and `docker-compose.yml`), then `docker compose up -d --build`. On Synology, upload the new release files over the old ones and choose Action → **Build**; if the old version keeps running, Container Manager reused the old image: delete it under **Image** and build again.
 
-After updating, do a test run and open the **Technical log**: its first lines show the version that actually ran (`tesla_mtc 1.2.1`). The release notes list what changed.
+After updating, do a test run and open the **Technical log**: its first lines show the version that actually ran (`tesla_mtc 1.3.0`). The release notes list what changed.
 
 ## Troubleshooting
 

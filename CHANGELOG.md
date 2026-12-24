@@ -6,6 +6,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-25
+
 ### Added
 - The web interface refreshes the Tesla token when it was not used for 7 days (`TESLA_REFRESH_DAYS`),
   so it does not expire unused. It warns on the page and in `/status` (`tesla_token`) when that fails.
@@ -130,6 +132,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 Baseline: the state of the project when maintenance moved to @Jochemp88
 (commit `0df93ae`).
 
+[1.3.0]: https://github.com/WesSec/tesla_mtc/compare/v1.2.1...v1.3.0
+[1.2.1]: https://github.com/WesSec/tesla_mtc/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/WesSec/tesla_mtc/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/WesSec/tesla_mtc/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/WesSec/tesla_mtc/compare/v1.0.0...v1.1.0
