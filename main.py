@@ -1,4 +1,5 @@
 import os
+import io
 import requests
 import base64
 from dotenv import load_dotenv
@@ -7,10 +8,10 @@ from pdf2image import convert_from_bytes
 import logging
 import time
 import token_store
+from functools import partial
 from MTC import MTCClient
-from util import Colors, HTTP_TIMEOUT
+from util import Colors, HTTP_TIMEOUT, live_mode
 from version import __version__
-from tqdm import tqdm
 
 
 # MTC country mapping
@@ -210,6 +211,22 @@ class TeslaChargingAPI:
             
         return self.tokens['access_token']
 
+    def _request(self, method, url, **kwargs):
+        """A Tesla call whose errors do not show the full VIN, which is part of every address."""
+        try:
+            response = method(url, headers=self.get_headers(), timeout=HTTP_TIMEOUT, **kwargs)
+            response.raise_for_status()
+            return response
+        except requests.exceptions.RequestException as e:
+            raise type(e)(self.mask_vin(e), response=e.response) from None
+
+    def mask_vin(self, text):
+        """Keeps only the last 4 characters of the VIN: enough to tell cars apart."""
+        if not self.vin:
+            return str(text)
+        # Anything but a full VIN of 17 characters is hidden completely
+        return str(text).replace(self.vin, f"[VIN ...{self.vin[-4:]}]" if len(self.vin) == 17 else "[VIN]")
+
     def get_headers(self):
         """Get headers matching the Tesla app"""
         request_id = str(uuid.uuid4())
@@ -248,20 +265,10 @@ class TeslaChargingAPI:
                 'operationName': 'getChargingHistoryV2'
             }
             
-            response = requests.post(
-                f"{self.base_url}/graphql",
-                headers=self.get_headers(),
-                params=params,
-                json=payload,
-                timeout=HTTP_TIMEOUT
-            )
-            
-            if response.status_code != 200:
-                logging.error(f"Error response: {response.status_code} - {response.text}")
-            response.raise_for_status()
-            
-            return response.json()
+            return self._request(requests.post, f"{self.base_url}/graphql", params=params, json=payload).json()
         except requests.exceptions.RequestException as e:
+            if e.response is not None:
+                logging.error(f"Error response: {self.mask_vin(e.response.text)[:500]}")
             logging.error(f"Error fetching charging history: {e}")
             raise
 
@@ -275,14 +282,7 @@ class TeslaChargingAPI:
                 'vin': self.vin
             }
             
-            response = requests.get(
-                f"{self.invoice_url}/{invoice_id}",
-                headers=self.get_headers(),
-                params=params,
-                timeout=HTTP_TIMEOUT
-            )
-            response.raise_for_status()
-            return response.content
+            return self._request(requests.get, f"{self.invoice_url}/{invoice_id}", params=params).content
         except requests.exceptions.RequestException as e:
             logging.error(f"Error downloading invoice: {e}")
             raise
@@ -290,8 +290,8 @@ class TeslaChargingAPI:
     def convert_pdf_to_base64_jpeg(self, pdf_content):
         """Convert PDF content to base64 encoded JPEG"""
         try:
-            # Convert PDF to image
-            images = convert_from_bytes(pdf_content)
+            # MTC takes one image: only convert the first page
+            images = convert_from_bytes(pdf_content, first_page=1, last_page=1)
             if not images:
                 return None
             
@@ -299,7 +299,6 @@ class TeslaChargingAPI:
             first_page = images[0]
             
             # Save to bytes
-            import io
             img_byte_arr = io.BytesIO()
             first_page.save(img_byte_arr, format='JPEG')
             img_byte_arr = img_byte_arr.getvalue()
@@ -310,8 +309,18 @@ class TeslaChargingAPI:
             logging.error(f"Error converting PDF to JPEG: {e}")
             return None
 
+    def get_invoice_jpeg(self, invoice_ids):
+        """The invoice as base64 encoded JPEG, or None. With several invoices the last one is used."""
+        invoice = None
+        for invoice_id in invoice_ids:
+            try:
+                invoice = self.convert_pdf_to_base64_jpeg(self.get_invoice_pdf(invoice_id))
+            except Exception as e:
+                logging.error(f"Error processing invoice: {e}")
+        return invoice
+
     def process_charging_sessions(self):
-        """Process charging sessions and return structured data"""
+        """Process charging sessions and return structured data. Invoices are not downloaded yet."""
         try:
             history = self.get_charging_history()
             
@@ -336,7 +345,7 @@ class TeslaChargingAPI:
             max_sessions = int(os.getenv('MAX_SESSIONS', 1))
             
             # Process limited number of sessions
-            for session in tqdm(charging_data[:max_sessions], desc="Pulling tesla information and invoices"):
+            for session in charging_data[:max_sessions]:
                 # Check session ID against skip list
                 session_id = session.get('chargeSessionId')
                 if session_id in skip_list:
@@ -397,7 +406,7 @@ class TeslaChargingAPI:
                     'kwh_charged': 0,
                     'total_price': 0,
                     'currency': None,
-                    'invoice_jpeg_base64': None,
+                    'invoice_ids': [i['contentId'] for i in session.get('invoices') or [] if i.get('contentId')],
                     'countryCode': country_code,
                     'isForeign': is_foreign,
                     'countryId': country_id
@@ -407,8 +416,8 @@ class TeslaChargingAPI:
                 if session.get('fees'):
                     for fee in session['fees']:
                         if fee.get('feeType') == 'CHARGING':
-                            processed_session['kwh_charged'] = fee.get('usageBase', 0)
-                            processed_session['total_price'] = fee.get('totalDue', 0)
+                            processed_session['kwh_charged'] = fee.get('usageBase') or 0
+                            processed_session['total_price'] = fee.get('totalDue') or 0
                             processed_session['currency'] = fee.get('currencyCode')
                 
                 currency = processed_session.get('currency')
@@ -417,16 +426,11 @@ class TeslaChargingAPI:
                     logging.info("Please calculate the exchange rate and submit this claim manually to MTC.")
                     continue
                 
-                # Process invoice if available
-                if session.get('invoices'):
-                    for invoice in session['invoices']:
-                        if invoice.get('contentId'):
-                            try:
-                                pdf_content = self.get_invoice_pdf(invoice['contentId'])
-                                processed_session['invoice_jpeg_base64'] = self.convert_pdf_to_base64_jpeg(pdf_content)
-                            except Exception as e:
-                                logging.error(f"Error processing invoice: {e}")
-                
+                if processed_session['total_price'] <= 0:
+                    logging.info(f"Skipping session at {session.get('siteLocationName')} on "
+                                 f"{session['chargeStartDateTime']}: there is no amount to claim.")
+                    continue
+
                 sessions.append(processed_session)
             
             return sessions
@@ -435,24 +439,6 @@ class TeslaChargingAPI:
             logging.error(f"Error processing charging sessions: {e}")
             raise
 
-
-def submit_to_mtc(session_data):
-    """
-    Submit reimbursement to MTC using the provided session data
-    Args:
-        session_data: Dictionary containing:
-            - datetime: ISO format datetime
-            - location: charging location
-            - chargeSessionID: unique session ID for checking duplicates
-            - kwh_charged: amount of kWh charged
-            - total_price: price in EUR
-            - currency: currency code
-            - invoice_jpeg_base64: base64 encoded JPEG of invoice
-    Returns:
-        bool: True if submission successful, False otherwise
-    """
-    client = MTCClient()
-    return client.submit_reimbursement(session_data)
 
 def main():
     # Set up logging with a cleaner format
@@ -464,6 +450,9 @@ def main():
     
     try:
         logging.info(f"Starting Tesla charging session processing (tesla_mtc {__version__})")
+        mode = os.getenv('MODE', '').strip()
+        if not live_mode() and mode.upper() != 'DRY':
+            logging.warning(f"MODE is '{mode}': this is a test run. Only MODE=LIVE submits claims.")
         api = TeslaChargingAPI()
         sessions = api.process_charging_sessions()
         
@@ -474,21 +463,18 @@ def main():
         logging.info(f"Found {len(sessions)} charging sessions to process")
         
         mtc_client = MTCClient()
-        
-        
-        
+        if mtc_client.login_failed:
+            raise RuntimeError("Could not log in to MTC. Check MTC_USERNAME and MTC_PASSWORD.")
+
         # Process each session
         for session in sessions:
             logging.info(f"\n{Colors.HEADER}--- Processing Session ---{Colors.ENDC}")
             logging.info(f"Location: {Colors.BOLD}{session['location']}{Colors.ENDC} on {session['datetime']}")
             logging.info(f"Details:  {Colors.OKBLUE}{session['kwh_charged']:.3f} kWh, {session['currency']} {session['total_price']:.2f}{Colors.ENDC}")
             
-            if not session.get('invoice_jpeg_base64'):
-                logging.warning(f"{Colors.WARNING}No invoice found, skipping.{Colors.ENDC}")
-                continue
-
-            # MTCClient now returns colored messages
-            success, message = mtc_client.submit_reimbursement(session)
+            # MTCClient now returns colored messages. It only asks for the invoice when needed.
+            success, message = mtc_client.submit_reimbursement(
+                session, load_invoice=partial(api.get_invoice_jpeg, session['invoice_ids']))
 
             # The message from the client is already colored and formatted.
             # We just need to decide the log level based on success.

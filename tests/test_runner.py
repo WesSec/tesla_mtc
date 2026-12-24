@@ -16,7 +16,6 @@ from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
-from tqdm import tqdm
 
 import healthcheck
 import main
@@ -112,15 +111,33 @@ def test_result_page_renders(dry_run_log, lang, expected):
     assert "Supercharger Teststad NL" in page
 
 
-def test_tqdm_progress_is_read():
-    """The page shows Tesla progress from tqdm's output (tqdm is not pinned)."""
-    out = io.StringIO()
-    for _ in tqdm(range(3), desc="Pulling tesla information and invoices", file=out, mininterval=0):
-        pass
-    # The runner reads the output in text mode, where tqdm's carriage returns end a line
-    lines = out.getvalue().replace("\r", "\n").splitlines()
+def test_progress_of_a_running_run(dry_run_log):
+    def page(lines):
+        return runner.render({"running": True, "mode": "DRY", "sessions": 4, "exit_code": None, "log": lines,
+                              "started": datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc), "finished": None}, "en", 4)
 
-    assert runner.parse_log(lines)["progress"] == (3, 3)
+    second = [i for i, line in enumerate(dry_run_log) if "--- Processing Session ---" in line][1]
+    assert "Fetching sessions from Tesla" in page(dry_run_log[:1])
+    assert "Processing session 2 of 4" in page(dry_run_log[:second + 1])
+
+
+def test_failed_mtc_login_stops_the_run(monkeypatch, caplog):
+    monkeypatch.setattr(main.TeslaChargingAPI, "get_charging_history", lambda self: tesla_history(tesla_session(NEW_ID)))
+    monkeypatch.setattr(main.MTCClient, "login", lambda self: False)
+
+    with pytest.raises(RuntimeError, match="Could not log in to MTC"):
+        main.main()
+
+    assert "Processing Session" not in caplog.text
+
+
+def test_unknown_mode_is_mentioned(monkeypatch, caplog):
+    monkeypatch.setenv("MODE", "LIFE")
+    monkeypatch.setattr(main.TeslaChargingAPI, "get_charging_history", lambda self: tesla_history())
+
+    main.main()
+
+    assert "MODE is 'LIFE': this is a test run" in caplog.text
 
 
 def test_crash_and_sensitive_lines():

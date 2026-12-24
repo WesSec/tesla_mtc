@@ -283,6 +283,7 @@ After updating, do a test run and open the **Technical log**: its first lines sh
 | The page does not open | Check the container is running and the port under `ports:`. On a NAS, check the firewall allows the port. |
 | **Submit claims** is greyed out with a 🔒 note | Submitting is off. Follow [Switch submitting on](#4-switch-submitting-on). Set it in `docker-compose.yml`, not `.env`, and rebuild rather than restart. |
 | "Run failed" | Open the **Technical log** on the page. Common causes: an expired `TESLA_REFRESH_TOKEN`, or wrong MTC login details in `.env`. |
+| **Failed** with "may have been submitted" | MTC gave no clear answer after the claim was sent. Check your claims at MTC before you submit again. |
 | Error about `skip.txt` / *Is a directory* | Docker created a folder because `skip.txt` did not exist. Remove the folder, create an empty `skip.txt` file and restart. |
 | A session you claimed by hand is **Ready to submit** | Put its Tesla session ID in MTC's note field, or add it to `skip.txt`. |
 | A warning about the maximum number of MTC transactions | Your `LOOKBACK_PERIOD` holds more MTC transactions than `MTC_MAX_RECORDS`. Older sessions are then shown as **Check by hand**. Raise `MTC_MAX_RECORDS` in `.env`, or lower `LOOKBACK_PERIOD`. |

@@ -24,8 +24,8 @@ jobs:
         # 3.12 is the oldest tested version, 3.15 the Docker image and the newest release
         python: ["3.12", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -42,10 +42,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build (not pushed)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -84,7 +84,9 @@ jobs:
             sleep 1
           done
           start() {
+            # Same restrictions as docker-compose.example.yml
             docker run -d --name token_ci --network tesla_ci -v tesla_ci_data:/app/data \
+              --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
               -e TESLA_AUTH_URL=http://fake_tesla:8081 -e TESLA_REFRESH_TOKEN=refresh-0 tesla_mtc:ci
             for _ in $(seq 1 30); do
               docker exec token_ci python -c "import json, urllib.request as u; assert json.load(u.urlopen('http://127.0.0.1:8080/status'))['tesla_token'] == 'ok'" \
@@ -97,6 +99,8 @@ jobs:
 
           start
           test "$(saved)" = "refresh-1"
+          # The invoice converter also works with these restrictions
+          docker exec token_ci python -c "import io, main; from PIL import Image; b = io.BytesIO(); Image.new('RGB', (50, 50)).save(b, 'PDF'); assert main.TeslaChargingAPI().convert_pdf_to_base64_jpeg(b.getvalue())"
           # Private to the unprivileged user, also on a named volume
           test "$(docker exec token_ci stat -c '%a %u' data)" = "700 1000"
           test "$(docker exec token_ci stat -c '%a %u' data/tesla_token.json)" = "600 1000"

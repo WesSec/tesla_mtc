@@ -12,6 +12,8 @@ Automatically submit Tesla charging sessions to MultiTankCard (MTC) for reimburs
 
 ### Security Notice
 
+See [SECURITY.md](SECURITY.md) for running tesla_mtc safely and reporting a security problem.
+
 Never commit your `.env` file or share your:
 
 - Tesla refresh token/credentials
@@ -76,7 +78,7 @@ See **[docs/web-runner.md](docs/web-runner.md)** for the full setup (including S
 - `IBAN`: Your bank account number for reimbursement payouts
 - `MTC_USERNAME`: MTC platform username
 - `MTC_PASSWORD`: MTC platform password
-- `MODE`: Set to 'DRY' for testing (no actual submissions, anything !DRY will actually submit)
+- `MODE`: `LIVE` submits claims. Anything else, such as `DRY`, a typo or no value, is a test run that submits nothing
 
 ### Optional Settings
 
@@ -112,7 +114,7 @@ your `.env`. If Tesla rejects the token anyway, for example after a password cha
 - **Duplicate Detection**: Automatically checks both the `ClaimNote` (Toelichting) and `Note` (Notities) fields in your MTC transaction history for the Tesla charging session ID to prevent duplicate submissions. (Tip: If you manually declare an invoice, paste the Tesla Session ID into the MTC Note field to ensure the script ignores it!).
 - **Manual Override (Skip List)**: Create a `skip.txt` file in the root directory and paste the Tesla `chargeSessionId`s you want to ignore (one per line). The script will bypass them.
 - **Foreign Currency Handling**: Automatically detects and skips foreign currency invoices (e.g., GBP) to prevent incorrect EUR payouts, prompting you to declare them manually.
-- **Dry Run Mode**: Test the system and view planned submissions without actually sending claims to MTC (set `MODE=DRY` in your `.env`).
+- **Dry Run Mode**: Test the system and view planned submissions without actually sending claims to MTC. This is what happens unless you set `MODE=LIVE` in your `.env`.
 
 ## Versioning
 
@@ -141,6 +143,8 @@ To publish an existing release again, for example to pick up security updates of
 
 The system includes error handling:
 - Checks for API-level errors in responses
+- Never sends a claim again when it may have reached MTC: without a clear answer it asks you to check MTC first
+- Stops when the MTC login fails, instead of trying again with the same password
 - Validates submissions before processing
 
 ## Troubleshooting

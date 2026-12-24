@@ -18,10 +18,30 @@ and this project follows [Semantic Versioning](https://semver.org/).
   arm64 (for example a Raspberry Pi or an ARM-based NAS) with every release, after a smoke test.
 
 ### Changed
+- **Only `MODE=LIVE` submits claims.** Any other value, such as a typo, `"DRY"` with quotes or an empty
+  value, used to submit for real and is now a test run. If you submit with another value than `LIVE`,
+  change it. The web interface is not affected.
+- Invoices are only downloaded for sessions that are not claimed yet, only their first page is converted,
+  and the MTC transactions are fetched once per run. Right before a claim is really sent they are fetched again.
+- `docker-compose.example.yml` runs the container without special rights and with a read-only file system.
 - `docker-compose.example.yml` and the setup guide use the ready-made image: a new setup needs only
   `.env`, `skip.txt` and the compose file, and updating is `docker compose pull && docker compose up -d`.
   Building the image yourself still works with `build: .`; see "Updating" in `docs/web-runner.md`
   to switch an existing setup.
+
+### Fixed
+- A claim is never sent again when it may have reached MTC. This already applied when MTC did not answer
+  in time, and now also to a dropped connection, a server error and an unreadable answer.
+- Sessions without an amount are skipped instead of claimed for €0.00.
+- A failed MTC login stops the run. Every session used to try the same password again, which could lock
+  the account.
+
+### Security
+- Error messages only show the last 4 characters of the VIN, which is part of the address of every Tesla call.
+- Added `SECURITY.md`. The GitHub Actions are pinned to exact commits.
+
+### Removed
+- The `tqdm` dependency and unused test code in `MTC.py`.
 
 ## [1.2.1] - 2026-11-05
 

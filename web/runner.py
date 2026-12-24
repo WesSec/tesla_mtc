@@ -188,7 +188,7 @@ TEXT = {
         "scope": "last {n} sessions", "scope_one": "last session",
         "chip_DRY": "TEST", "chip_LIVE": "LIVE",
         "running": "Running",
-        "step_start": "Starting", "step_fetch": "Fetching sessions and invoices from Tesla",
+        "step_start": "Starting", "step_fetch": "Fetching sessions from Tesla",
         "step_login": "Logged in to MTC", "step_session": "Processing session {i} of {n}",
         "live_off": "Submitting is switched off. Check a test run first, then switch it on.",
         "live_how": "How do I switch it on?",
@@ -255,7 +255,7 @@ TEXT = {
         "scope": "laatste {n} sessies", "scope_one": "laatste sessie",
         "chip_DRY": "PROEF", "chip_LIVE": "LIVE",
         "running": "Bezig",
-        "step_start": "Opstarten", "step_fetch": "Laadsessies en facturen ophalen bij Tesla",
+        "step_start": "Opstarten", "step_fetch": "Laadsessies ophalen bij Tesla",
         "step_login": "Ingelogd bij MTC", "step_session": "Sessie {i} van {n} verwerken",
         "live_off": "Declareren staat uit. Controleer eerst een proefrun en zet het dan aan.",
         "live_how": "Hoe zet ik dit aan?",
@@ -375,7 +375,6 @@ class Fmt:
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[(\w+)\] (.*)$")
-PROGRESS = re.compile(r"^(.*?):\s+(\d+)%\|.*?\|\s*(\d+)/(\d+)")
 LOCATION = re.compile(r"^Location: (.*) on (\S+)$")
 DETAILS = re.compile(r"^Details:\s+([\d.]+) kWh, (\w+) ([\d.]+)$")
 HIDDEN = ("CSRF token", "SSL certificate verification is disabled")
@@ -386,21 +385,18 @@ FAILED = ("Claim submission failed", "Failed after", "Failed to submit claim",
 
 
 def clean_lines(lines):
-    """Strip ANSI colours and noisy/sensitive lines; keep only the last progress bar state."""
+    """Strip ANSI colours and noisy/sensitive lines."""
     out = []
     for raw in lines:
         line = ANSI.sub("", raw)
         if any(h in line for h in HIDDEN):
-            continue
-        if PROGRESS.match(line) and out and PROGRESS.match(out[-1]):
-            out[-1] = line
             continue
         out.append(line)
     return out
 
 
 def parse_log(lines):
-    result = {"sessions": [], "notes": [], "progress": None, "step": None,
+    result = {"sessions": [], "notes": [], "step": None,
               "found": None, "skiplist": None, "blocked": False, "crashed": False}
     current = None
     for line in clean_lines(lines):
@@ -410,11 +406,6 @@ def parse_log(lines):
             result["blocked"] = True
         if line.startswith("Traceback") or "Process failed:" in line:
             result["crashed"] = True
-        p = PROGRESS.match(line)
-        if p:
-            result["progress"] = (int(p.group(3)), int(p.group(4)))
-            result["step"] = "fetch"
-            continue
         m = LOG_LINE.match(line)
         if not m:
             if "--- Processing Session ---" in line:
@@ -424,6 +415,9 @@ def parse_log(lines):
                 result["step"] = "session"
             continue
         level, msg = m.group(1), m.group(2).strip()
+        if msg.startswith("Starting Tesla charging session processing"):
+            result["step"] = "fetch"
+            continue
         if msg.startswith("Found ") and "charging sessions" in msg:
             result["found"] = int(re.findall(r"\d+", msg)[0])
             continue
@@ -686,14 +680,11 @@ def render(snap, lang, picked):
                      f'<b>{f(key + "_title")}</b>{f(key + "_text")}</div></div>')
 
     if running:
-        done, total = parsed["progress"] or (0, 0)
-        pct = int(done / total * 100) if total else 5
+        pct = 5
         step = f("step_" + (parsed["step"] or "start"), i=len(parsed["sessions"]),
                  n=parsed["found"] or "?")
         if parsed["step"] == "session" and parsed["found"]:
             pct = int(len(parsed["sessions"]) / parsed["found"] * 100)
-        elif parsed["step"] == "fetch" and total:
-            step += f" ({done}/{total})"
         parts.append(f'<div class="card"><b>{f("running")}</b>{chip}'
                      f'<div class="bar"><div style="width:{pct}%"></div></div>'
                      f'<div class="hint">{esc(step)}…</div></div>')

@@ -24,6 +24,14 @@ services:
       - ./skip.txt:/app/skip.txt:ro
       # Keeps the newest Tesla refresh token when the container is recreated
       - tesla_data:/app/data
+    # tesla_mtc needs no special rights and only writes to the volume above
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   tesla_data:
