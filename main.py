@@ -164,7 +164,8 @@ class TeslaAuth:
             response = requests.post(
                 f"{self.auth_url}/token",
                 data=data,
-                timeout=HTTP_TIMEOUT
+                timeout=HTTP_TIMEOUT,
+                allow_redirects=False  # never pass the refresh token on to another address
             )
             if response.status_code == 401:
                 logging.error("Tesla rejected the refresh token (expired or revoked). "
@@ -172,11 +173,12 @@ class TeslaAuth:
             response.raise_for_status()
             
             tokens = response.json()
+            access_token = tokens['access_token']  # an answer without one is not a refresh: save nothing
             # Tesla may replace the refresh token; keep the newest one for the next refresh and the next run
             self.refresh_token = tokens.get('refresh_token') or self.refresh_token
             token_store.save(self.env_refresh_token, self.refresh_token)
             return {
-                'access_token': tokens['access_token'],
+                'access_token': access_token,
                 'refresh_token': self.refresh_token,
                 'expires_in': tokens['expires_in']
             }

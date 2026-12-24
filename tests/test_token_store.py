@@ -1,11 +1,15 @@
 import json
 import logging
 import os
+import subprocess
+import sys
+import threading
 import time
 
 import pytest
 import requests
 
+import fake_tesla
 import main
 import tesla_refresh
 import token_store
@@ -16,7 +20,8 @@ def tesla(monkeypatch):
     """Fakes Tesla's token endpoint: records the refresh tokens sent and answers from a list."""
     sent, answers = [], []
 
-    def post(url, data=None, timeout=None):
+    def post(url, data=None, timeout=None, allow_redirects=True):
+        assert allow_redirects is False  # a redirect would send the token to another address
         sent.append(data["refresh_token"])
         status, body = answers.pop(0)
         response = requests.Response()
@@ -92,6 +97,12 @@ def test_rejected_token_is_explained(tesla, caplog):
     assert "TESLA_REFRESH_TOKEN" in caplog.text
 
 
+def test_answer_without_access_token_is_not_saved(tesla):
+    tesla[1].append((200, {}))
+    assert tesla_refresh.refresh_if_due() == tesla_refresh.FAILED
+    assert token_store.last_refresh("env-1") == 0
+
+
 # --- Periodic refresh -------------------------------------------------------------------
 
 def test_refresh_only_when_due(tesla, monkeypatch):
@@ -133,3 +144,59 @@ def test_no_refresh_when_the_new_token_cannot_be_kept(tesla, monkeypatch, tmp_pa
     monkeypatch.setenv("TESLA_TOKEN_FILE", str(tmp_path / "file" / "token.json"))
     assert tesla_refresh.refresh_if_due() == tesla_refresh.FAILED
     assert tesla[0] == []
+
+
+# --- Real processes and real HTTP, against a server that accepts every token only once ------
+
+@pytest.fixture
+def strict_tesla(monkeypatch):
+    server = fake_tesla.make_server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("TESLA_AUTH_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("TESLA_REFRESH_TOKEN", "refresh-0")
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def run_refresh():
+    return subprocess.run([sys.executable, tesla_refresh.__file__], capture_output=True, text=True, timeout=60)
+
+
+def test_next_process_uses_the_saved_token(strict_tesla):
+    path = os.environ["TESLA_TOKEN_FILE"]
+    for expected in (1, 2):
+        result = run_refresh()
+        assert result.returncode == tesla_refresh.OK, result.stderr
+        assert strict_tesla.refreshes == expected
+        assert "refresh-" not in result.stdout + result.stderr  # tokens never end up in the log
+        with open(path) as f:
+            stored = json.load(f)
+        assert stored["refresh_token"] == f"refresh-{expected}"
+        with open(path, "w") as f:  # long ago, so the next process refreshes again
+            json.dump(dict(stored, refreshed=1), f)
+
+    os.unlink(path)  # what happens without the Docker volume
+    assert run_refresh().returncode == tesla_refresh.REJECTED
+
+
+def test_redirect_does_not_pass_the_token_on(strict_tesla, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{strict_tesla.server_port}/token")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Redirect) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        monkeypatch.setenv("TESLA_AUTH_URL", f"http://127.0.0.1:{server.server_port}")
+        assert run_refresh().returncode == tesla_refresh.FAILED
+        server.shutdown()
+    assert strict_tesla.refreshes == 0

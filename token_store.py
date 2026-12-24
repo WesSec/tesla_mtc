@@ -69,6 +69,9 @@ def save(env_token, refresh_token):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"source": _fingerprint(env_token), "refresh_token": refresh_token,
                        "refreshed": time.time()}, f)
+            # On disk before the swap: the old token may already be useless after a power cut
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except OSError as e:
         if tmp and os.path.exists(tmp):

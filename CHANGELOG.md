@@ -13,6 +13,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   Docker setups need the `tesla_data:/app/data` volume from `docker-compose.example.yml` to keep it
   when the container is recreated.
 - A clear message when Tesla rejects the refresh token.
+- The refresh token is never passed on when Tesla's login server answers with a redirect.
 - A workflow that publishes a ready-made Docker image to `ghcr.io/wessec/tesla_mtc` for amd64 and
   arm64 (for example a Raspberry Pi or an ARM-based NAS) with every release, after a smoke test.
 
