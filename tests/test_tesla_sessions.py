@@ -1,5 +1,6 @@
 """main.py: turning Tesla's charging history into claims (all data fictional)."""
 import builtins
+import traceback
 
 import pytest
 
@@ -41,7 +42,8 @@ def test_dutch_session(tesla):
     assert session["currency"] == "EUR"
     assert session["isForeign"] is False
     assert session["countryId"] == "NL"
-    assert session["invoice_jpeg_base64"] == f"jpeg:%PDF content-{NL_ID}"
+    assert session["invoice_ids"] == [f"content-{NL_ID}"]
+    assert tesla.get_invoice_jpeg(session["invoice_ids"]) == f"jpeg:%PDF content-{NL_ID}"
 
 
 def test_supported_foreign_country_uses_the_mtc_code(tesla):
@@ -109,10 +111,75 @@ def test_session_without_invoice_is_kept_for_reporting(tesla):
 
     [session] = tesla.process_charging_sessions()
 
-    assert session["invoice_jpeg_base64"] is None
+    assert session["invoice_ids"] == []
+    assert tesla.get_invoice_jpeg([]) is None
 
 
 def test_unexpected_response_gives_no_sessions(tesla):
     tesla.history = {"errors": [{"message": "Unauthorized"}]}
 
     assert tesla.process_charging_sessions() == []
+
+
+@pytest.mark.parametrize("total", [0, 0.0, None])
+def test_session_without_an_amount_is_skipped(tesla, total):
+    tesla.history = history(tesla_session(DE_ID, country="DE", total=total), tesla_session(NL_ID))
+
+    assert ids(tesla.process_charging_sessions()) == [NL_ID]
+
+
+def test_failing_invoice_download_is_reported_as_no_invoice(tesla):
+    def fail(content_id):
+        raise main.requests.HTTPError("not available")
+    tesla.get_invoice_pdf = fail
+
+    assert tesla.get_invoice_jpeg(["content-1"]) is None
+
+
+def test_only_the_first_page_is_converted(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "convert_from_bytes", lambda pdf, **kwargs: calls.append(kwargs) or [])
+
+    assert main.TeslaChargingAPI().convert_pdf_to_base64_jpeg(b"%PDF") is None
+    assert calls == [{"first_page": 1, "last_page": 1}]
+
+
+# --- The VIN is part of every address; messages only show its last 4 characters ----------
+
+@pytest.mark.parametrize("failure", ["status", "connection"])
+@pytest.mark.parametrize("call", ["get_charging_history", "get_invoice_pdf"])
+def test_errors_do_not_show_the_full_vin(monkeypatch, caplog, failure, call):
+    monkeypatch.setenv("TESLA_VIN", "TESTVIN0123456789")
+
+    def request(url, params=None, **kwargs):
+        full_url = main.requests.Request("GET", url, params=params).prepare().url
+        assert "TESTVIN0123456789" in full_url
+        if failure == "connection":
+            raise main.requests.ConnectionError(f"Max retries exceeded with url: {full_url}")
+        response = main.requests.Response()
+        response.status_code, response.url, response._content = 503, full_url, b"vin TESTVIN0123456789 failed"
+        return response
+
+    monkeypatch.setattr(main.requests, "get", request)
+    monkeypatch.setattr(main.requests, "post", request)
+    api = main.TeslaChargingAPI()
+    api.ensure_valid_token = lambda: "access"
+
+    with pytest.raises(main.requests.RequestException) as error:
+        getattr(api, call)(*(["content-1"] if call == "get_invoice_pdf" else []))
+
+    shown = "".join(traceback.format_exception(error.value)) + caplog.text
+    assert "[VIN ...6789]" in shown
+    assert "TESTVIN" not in shown
+    assert "56789" not in shown
+
+
+@pytest.mark.parametrize("vin, expected", [
+    ("TESTVIN0123456789", "car [VIN ...6789]"),
+    ("SHORT", "car [VIN]"),  # not a real VIN: the last 4 characters would be most of it
+    ("", "car "),
+])
+def test_mask_vin(monkeypatch, vin, expected):
+    monkeypatch.setenv("TESLA_VIN", vin)
+
+    assert main.TeslaChargingAPI().mask_vin(f"car {vin}") == expected

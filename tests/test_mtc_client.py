@@ -1,4 +1,5 @@
 """MTCClient: duplicate check, safety limits and the claim that is sent (all data fictional)."""
+import socket
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -9,6 +10,7 @@ from conftest import FakeResponse, claim, days_ago, mtc_transaction, utc_days_ag
 
 SESSION = "00000000-0000-4000-8000-000000000001"
 OTHER = "00000000-0000-4000-8000-000000000099"
+REAL_SEND = requests.adapters.HTTPAdapter.send  # conftest.py blocks the network in every test
 DAILY_LIMIT = "Deze transactie overschrijdt de voor uw pas ingestelde limiet per dag."
 
 
@@ -208,6 +210,187 @@ def test_mtc_api_exception_stops_before_submitting(make_mtc_client, monkeypatch)
 
     assert not ok
     assert "API error fetching transactions: Session expired" in message
+
+
+# --- Only MODE=LIVE submits -------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", [None, "", "DRY", "dry", "DRY ", '"DRY"', "dry-run", "TEST", "true", '"LIVE"'])
+def test_any_other_mode_than_live_submits_nothing(make_mtc_client, monkeypatch, mode):
+    if mode is not None:
+        monkeypatch.setenv("MODE", mode)
+    client = make_mtc_client(submit_results=[{"Success": True}])
+
+    ok, message = client.submit_reimbursement(claim(SESSION))
+
+    assert ok
+    assert "[DRY RUN]" in message
+    assert client.session.payloads("/ActionClaim_Create") == []
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "live", " Live "])
+def test_live_mode_submits(make_mtc_client, monkeypatch, mode):
+    monkeypatch.setenv("MODE", mode)
+    client = make_mtc_client(submit_results=[{"Success": True}])
+
+    assert "Successfully submitted claim" in client.submit_reimbursement(claim(SESSION))[1]
+
+
+# --- A claim that may have arrived is never sent again -----------------------------------
+
+class HttpError(FakeResponse):
+    def raise_for_status(self):
+        response = requests.Response()
+        response.status_code = self.payload
+        raise requests.HTTPError("error", response=response)
+
+
+class NoJson(FakeResponse):
+    def json(self):
+        raise requests.exceptions.JSONDecodeError("no JSON", "", 0)
+
+
+@pytest.mark.parametrize("answer", [
+    requests.ConnectionError("Remote end closed connection without response"),
+    requests.exceptions.ChunkedEncodingError("cut off"),
+    HttpError(502), HttpError(500), HttpError(403), NoJson(None), FakeResponse({}), FakeResponse({"data": None}),
+], ids=str)
+def test_unclear_answer_is_never_retried(make_mtc_client, monkeypatch, answer):
+    monkeypatch.setenv("MODE", "LIVE")
+    client = make_mtc_client()
+    fake_post, claims = client.session.post, []
+
+    def post(url, json=None, headers=None):
+        if not url.endswith("/ActionClaim_Create"):
+            return fake_post(url, json, headers)
+        claims.append(json)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    client.session.post = post
+    ok, message = client.submit_reimbursement(claim(SESSION))
+
+    assert not ok
+    assert "Claim submission failed" in message  # how the web interface recognises it
+    assert "may have been submitted" in message
+    assert len(claims) == 1
+
+
+def test_refused_connection_is_retried(make_mtc_client, monkeypatch):
+    monkeypatch.setenv("MODE", "LIVE")
+    with socket.socket() as s:  # a port nothing listens on
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    # A real error from requests, so a change in how it wraps urllib3's errors is noticed
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", REAL_SEND)
+    with pytest.raises(requests.ConnectionError) as refused:
+        requests.get(f"http://127.0.0.1:{port}/", timeout=5)
+    client = make_mtc_client(submit_results=[refused.value, {"Success": True}])
+
+    assert client.submit_reimbursement(claim(SESSION))[0]
+    assert len(client.session.payloads("/ActionClaim_Create")) == 2
+
+
+@pytest.mark.parametrize("amount", [0, -1.5])
+def test_claim_without_an_amount_is_not_submitted(make_mtc_client, monkeypatch, amount):
+    monkeypatch.setenv("MODE", "LIVE")
+    client = make_mtc_client(submit_results=[{"Success": True}])
+
+    assert not client.submit_reimbursement(claim(SESSION, total_price=amount))[0]
+    assert client.session.payloads("/ActionClaim_Create") == []
+
+
+# --- A wrong password is tried once ------------------------------------------------------
+
+def test_failed_login_is_not_repeated(monkeypatch):
+    logins = []
+    monkeypatch.setattr(MTC.MTCClient, "login", lambda self: bool(logins.append(1)))
+    client = MTC.MTCClient()
+
+    for i in range(3):
+        assert not client.submit_reimbursement(claim(f"session-{i}"))[0]
+    assert client.login_failed
+    assert len(logins) == 1
+
+
+def test_missing_login_details_are_not_sent(monkeypatch):
+    monkeypatch.delenv("MTC_PASSWORD")
+    monkeypatch.setattr(MTC.MTCClient, "login", lambda self: pytest.fail("logged in without a password"))
+
+    assert MTC.MTCClient().login_failed
+
+
+# --- Fetching only what is needed --------------------------------------------------------
+
+def test_transactions_are_fetched_once_per_test_run(make_mtc_client):
+    client = make_mtc_client([mtc_transaction(utc_days_ago(9), claim_note="session-2")])
+
+    results = [client.submit_reimbursement(claim(f"session-{i}"))[1] for i in range(4)]
+
+    assert ["Duplicate" in r for r in results] == [False, False, True, False]
+    assert len(client.session.payloads("/DataActionGetTransactions")) == 1
+
+
+def test_older_session_fetches_a_longer_list(make_mtc_client, monkeypatch):
+    monkeypatch.setenv("LOOKBACK_PERIOD", "0")
+    monkeypatch.setenv("MAX_SESSION_AGE_DAYS", "0")
+    client = make_mtc_client()
+
+    for days in (40, 80, 60):
+        client.submit_reimbursement(claim(f"session-{days}", when=days_ago(days)))
+
+    assert len(client.session.payloads("/DataActionGetTransactions")) == 2
+
+
+def test_claim_made_during_the_run_is_noticed(make_mtc_client, monkeypatch):
+    """The list is fetched again right before a claim is sent."""
+    monkeypatch.setenv("MODE", "LIVE")
+    client = make_mtc_client([mtc_transaction(utc_days_ago(9), claim_note=OTHER)])
+    client.submit_reimbursement(claim(OTHER))
+    client.session.transactions = [mtc_transaction(utc_days_ago(0), claim_note=SESSION)]
+
+    ok, message = client.submit_reimbursement(claim(SESSION))
+
+    assert ok
+    assert "Duplicate claim found" in message
+    assert client.session.payloads("/ActionClaim_Create") == []
+
+
+def test_invoice_is_only_loaded_for_a_session_to_submit(make_mtc_client):
+    client = make_mtc_client([mtc_transaction(utc_days_ago(9), claim_note=OTHER)])
+    loaded = []
+
+    def load():
+        loaded.append(1)
+        return "aW1n"
+
+    client.submit_reimbursement(claim(OTHER, invoice_jpeg_base64=None), load_invoice=load)
+    client.submit_reimbursement(claim("old", when=days_ago(90), invoice_jpeg_base64=None), load_invoice=load)
+    assert loaded == []
+
+    assert "[DRY RUN]" in client.submit_reimbursement(claim(SESSION, invoice_jpeg_base64=None), load_invoice=load)[1]
+    assert loaded == [1]
+
+
+def test_loaded_invoice_is_sent(make_mtc_client, monkeypatch):
+    monkeypatch.setenv("MODE", "LIVE")
+    client = make_mtc_client(submit_results=[{"Success": True}])
+
+    client.submit_reimbursement(claim(SESSION, invoice_jpeg_base64=None), load_invoice=lambda: "bG9hZGVk")
+
+    [payload] = client.session.payloads("/ActionClaim_Create")
+    assert payload["inputParameters"]["Attachment"]["Binary"] == "bG9hZGVk"
+
+
+def test_no_invoice_no_claim(make_mtc_client, monkeypatch):
+    monkeypatch.setenv("MODE", "LIVE")
+    client = make_mtc_client(submit_results=[{"Success": True}])
+
+    ok, message = client.submit_reimbursement(claim(SESSION, invoice_jpeg_base64=None), load_invoice=lambda: None)
+
+    assert not ok
+    assert "No invoice found" in message
+    assert client.session.payloads("/ActionClaim_Create") == []
 
 
 # --- Settings and helpers ------------------------------------------------------------

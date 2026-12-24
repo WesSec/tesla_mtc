@@ -17,16 +17,13 @@ import requests
 import time
 import logging
 import re
-from typing import Dict, Tuple, Any, Optional
+from typing import Callable, Dict, Tuple, Any, Optional
 from urllib.parse import unquote
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
-import sys # Required for logging to stdout in test_mtc_client
 from requests.adapters import HTTPAdapter
-from util import Colors, HTTP_TIMEOUT
-
-# For debugging purposes, can be removed or commented out in production
-# from requests_toolbelt.utils import dump
+from urllib3.exceptions import NewConnectionError
+from util import Colors, HTTP_TIMEOUT, live_mode
 
 # Module-level logger
 # It's good practice to get the logger by the module's name.
@@ -72,6 +69,19 @@ DEFAULT_MAX_RECORDS: int = 400
 # fails the normal host name check. Instead of switching verification off, the certificate
 # chain is still verified against the trusted CAs, and the certificate must be valid for this name.
 MTC_CERTIFICATE_NAME: str = "mtc.nl"
+
+
+class MTCError(Exception):
+    """MTC answered with an error."""
+
+
+def _never_sent(error: Exception) -> bool:
+    """Whether a request certainly did not reach MTC, because no connection was made."""
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    cause = error.args[0] if error.args else None
+    return (isinstance(error, requests.exceptions.ConnectionError)
+            and isinstance(getattr(cause, "reason", None), NewConnectionError))
 
 
 class MTCAdapter(HTTPAdapter):
@@ -136,7 +146,7 @@ class MTCClient:
 
         This involves loading configuration from .env, setting up the HTTP session,
         and attempting to log in to the MTC platform. If login fails, an error
-        is logged, and the client might be in a non-functional state.
+        is logged and `login_failed` is set; it is not tried again in this run.
         """
         load_dotenv()  # Load environment variables from .env file
 
@@ -150,6 +160,9 @@ class MTCClient:
         self.module_version: str = ""
         self.visit_id: str = ""
         self.visitor_id: str = ""
+        self.login_failed: bool = False
+        # (start, transactions) of the last list fetched, shared by the sessions of one run
+        self._transactions: Optional[Tuple[datetime, list]] = None
 
         try:
             self.lookback_period_months: int = int(os.getenv("LOOKBACK_PERIOD", "6"))
@@ -186,16 +199,12 @@ class MTCClient:
                 "MTC_USERNAME or MTC_PASSWORD not found in .env file. "
                 "MTCClient cannot operate without credentials."
             )
-            # Consider raising a custom exception like ConfigurationError here
-            # to prevent the application from proceeding with a non-functional client.
+            self.login_failed = True
             return
 
         # Attempt to log in upon initialization.
         if not self.login():
-            logger.error(
-                "MTC Client initialization failed: Could not log in to MTC. "
-                "Subsequent operations will likely fail."
-            )
+            self.login_failed = True
 
     def _initialize_session_headers(self) -> requests.Session:
         """
@@ -443,15 +452,140 @@ class MTCClient:
         """
         return "deze transactie overschrijdt de voor uw pas" in error_message.lower()
 
-    def submit_reimbursement(self, claim_data: Dict[str, Any], max_attempts: int = 3) -> Tuple[bool, str]:
+    def _get_transactions(self, session_dt: datetime, allow_cache: bool) -> Tuple[list, bool]:
+        """
+        MTC's transactions, going back far enough to find an earlier claim for a session at session_dt.
+
+        Args:
+            session_dt: Start of the charging session.
+            allow_cache: Whether the list fetched earlier in this run may be used.
+
+        Returns:
+            Tuple (list, bool): the transactions, newest first, and whether they came from the cache.
+
+        Raises:
+            MTCError: If MTC answers with an error.
+            requests.exceptions.RequestException: For network or HTTP errors.
+        """
+        now_utc = datetime.now(timezone.utc)
+        start_dt_lookback = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        for _ in range(self.lookback_period_months):
+            first_of_current_month = start_dt_lookback.replace(day=1)
+            start_dt_lookback = first_of_current_month - timedelta(days=1)
+            start_dt_lookback = start_dt_lookback.replace(day=1)
+        # Never stop short of the session itself: a session older than LOOKBACK_PERIOD
+        # would otherwise not be recognised as claimed and be submitted again.
+        session_lookback = (session_dt.astimezone(timezone.utc)
+                            - timedelta(days=CLAIM_DATE_MARGIN_DAYS)).replace(
+                                hour=0, minute=0, second=0, microsecond=0)
+        start_dt_lookback = min(start_dt_lookback, session_lookback)
+
+        if allow_cache and self._transactions is not None and self._transactions[0] <= start_dt_lookback:
+            return self._transactions[1], True
+
+        start_date_filter_api_str = start_dt_lookback.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+        end_date_filter_api_str = now_utc.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+        input_param_start_api_str = start_dt_lookback.strftime('%Y-%m-%d 00:00:00')
+        input_param_end_api_str = now_utc.strftime('%Y-%m-%d 23:59:59')
+
+        transactions_payload = {
+            "versionInfo": {"moduleVersion": self.module_version, "apiVersion": self._get_api_version('transactions')},
+            "viewName": "MainFlowMTC.Transactions",
+            "screenData": {"variables": {
+                "ShowSharePopup": False,
+                "InputParameterString": f"{input_param_start_api_str}|{input_param_end_api_str}|0",
+                "MaxRecords": self.max_transaction_records, "IsFirstLoad": True, "IsLoadMore": False,
+                "PopupValues": {"IconClassName":"","Title":"","Content":"","ButtonText":"","ButtonEventPayload":"","AlternativeLinkText":"","AlternativeLinkPayload":"","SecondAlternativeText":"","SecondAlternativeLinkPayload":""},
+                "IsShowNoClaimsPopup": False,
+                "TransactionTypeIdCurrentFilter": "", "_transactionTypeIdCurrentFilterInDataFetchStatus": 1,
+                "StartDateTimeCurrentFilter": start_date_filter_api_str, "_startDateTimeCurrentFilterInDataFetchStatus": 1,
+                "EndDateTimeCurrentFilter": end_date_filter_api_str, "_endDateTimeCurrentFilterInDataFetchStatus": 1,
+                "ForceRefreshList": 0, "_forceRefreshListInDataFetchStatus": 1
+            }}
+        }
+
+        logger.debug(f"Fetching transactions for duplicate check. Payload snippet: viewName='{transactions_payload['viewName']}'")
+        response = self.session.post(
+            f"{self.base_url}/MultiTankcard/screenservices/OtmTrx_Transactions/Screen/Overview/DataActionGetTransactions",
+            json=transactions_payload,
+            headers={"Referer": f"{self.base_url}/MultiTankcard/Transactions"}
+        )
+        response.raise_for_status()
+        transactions_data = response.json()
+
+        if "exception" in transactions_data:
+            api_exception_msg = transactions_data['exception'].get('message', str(transactions_data['exception']))
+            logger.error(f"API error fetching transactions for duplicate check: {api_exception_msg}")
+            raise MTCError(f"API error fetching transactions: {api_exception_msg}")
+
+        transactions = transactions_data.get("data", {}).get("Transactions", {}).get("List", [])
+        logger.info(
+            f"Checking {len(transactions)} MTC transactions since "
+            f"{start_dt_lookback.date()} for duplicates."
+        )
+        if len(transactions) >= self.max_transaction_records:
+            logger.warning(
+                f"MTC returned the maximum of {self.max_transaction_records} transactions, so "
+                f"older claims may be missing from the duplicate check. Sessions older than the "
+                f"oldest returned transaction are not submitted. Raise MTC_MAX_RECORDS or lower "
+                f"LOOKBACK_PERIOD."
+            )
+        self._transactions = (start_dt_lookback, transactions)
+        return transactions, False
+
+    def _reason_not_to_submit(self, claim_data: Dict[str, Any], session_dt: datetime,
+                              transactions: list) -> Optional[Tuple[bool, str]]:
+        """
+        Checks a session against the MTC transactions and the safety limits.
+
+        Returns:
+            The result for submit_reimbursement when the session must not be submitted
+            (already claimed, not checkable or too old), or None when it may be.
+        """
+        session_id = claim_data["chargeSessionId"]
+        for trx in transactions:
+            # Safely get both note fields and handle None types
+            claim_note = str(trx.get("ClaimNote") or "")
+            note = str(trx.get("Note") or "")
+
+            # Check if the Tesla session ID exists anywhere in either field
+            if session_id in claim_note or session_id in note:
+                return True, (f"{Colors.WARNING}Duplicate claim found for session ID {session_id} "
+                              f"(Location: {claim_data['location']}). Skipping submission.{Colors.ENDC}")
+
+        # A full list may have been cut off before this session's claim: the newest
+        # transactions come first, so only claims older than the oldest one can be missing.
+        if len(transactions) >= self.max_transaction_records:
+            oldest = _oldest_transaction_date(transactions)
+            earliest_claim = session_dt - timedelta(days=CLAIM_DATE_MARGIN_DAYS)
+            if oldest is None or oldest > earliest_claim:
+                oldest_text = oldest.date().isoformat() if oldest else "unknown"
+                return False, (f"{Colors.WARNING}Not submitted automatically: session {session_id} "
+                               f"(Location: {claim_data['location']}) could not be checked for duplicates, "
+                               f"because MTC returned the maximum of {self.max_transaction_records} "
+                               f"transactions and the oldest is from {oldest_text}. Raise MTC_MAX_RECORDS "
+                               f"or lower LOOKBACK_PERIOD, or check MTC and submit by hand.{Colors.ENDC}")
+
+        age_days = (datetime.now(timezone.utc) - session_dt.astimezone(timezone.utc)).days
+        if self.max_session_age_days and age_days > self.max_session_age_days:
+            return False, (f"{Colors.WARNING}Not submitted automatically: session {session_id} "
+                           f"(Location: {claim_data['location']}) is {age_days} days old, more than "
+                           f"MAX_SESSION_AGE_DAYS={self.max_session_age_days}. Check MTC and submit by "
+                           f"hand if it was not claimed yet.{Colors.ENDC}")
+        return None
+
+    def submit_reimbursement(self, claim_data: Dict[str, Any], max_attempts: int = 3,
+                             load_invoice: Optional[Callable[[], Optional[str]]] = None) -> Tuple[bool, str]:
         """
         Submits a reimbursement claim to MTC.
 
         Steps:
         1. Validates session; re-logins if needed.
-        2. Fetches recent transactions for duplicate checking using `chargeSessionId`.
-        3. If no duplicate and not DRY mode, submits the claim.
+        2. Checks MTC's transactions for an earlier claim, using `chargeSessionId`.
+        3. If there is none and MODE is LIVE, submits the claim.
         4. Handles daily submission limits by retrying with earlier dates.
+
+        Once a claim may have reached MTC it is never sent again: claims cannot be withdrawn.
 
         Args:
             claim_data: Claim details:
@@ -460,136 +594,72 @@ class MTCClient:
                 - "total_price" (float): Transaction total.
                 - "kwh_charged" (float): Energy in kWh.
                 - "location" (str): Charging location.
-                - "invoice_jpeg_base64" (str): Base64 JPEG invoice.
+                - "invoice_jpeg_base64" (str): Base64 JPEG invoice, unless load_invoice is given.
             max_attempts: Max retries for daily limit errors.
+            load_invoice: Returns the invoice (None: there is none). Only called for a session
+                that is not claimed yet.
 
         Returns:
             Tuple (bool, str): Success status and a descriptive message.
         """
+        if self.login_failed:
+            # Trying again with the same password could lock the account
+            return False, "Not submitted: the MTC login failed."
+
         if not self.session.cookies.get("osVisitor") or \
            not self.csrf_token or \
            self.csrf_token == INITIAL_CSRF_TOKEN:
             logger.warning("Session invalid before submission. Attempting re-login.")
             if not self.login():
+                self.login_failed = True
                 return False, "Authentication required for submission, and re-login failed."
-        
+
         try:
             original_claim_dt = datetime.fromisoformat(claim_data["datetime"])
         except ValueError:
             logger.error(f"Invalid 'datetime' in claim_data: '{claim_data['datetime']}'. Must be ISO 8601.")
             return False, f"Invalid datetime format: {claim_data['datetime']}"
 
+        session_id = claim_data["chargeSessionId"]
+        live = live_mode()
         current_submission_dt = original_claim_dt
+        invoice = claim_data.get("invoice_jpeg_base64")
 
         for attempt_num in range(max_attempts):
             logger.info(
                 f"Submission attempt {attempt_num + 1}/{max_attempts} for session "
-                f"ID '{claim_data['chargeSessionId']}' with date {current_submission_dt.date()}"
+                f"ID '{session_id}' with date {current_submission_dt.date()}"
             )
             try:
-                # --- 1. Fetch recent transactions for duplicate checking ---
-                now_utc = datetime.now(timezone.utc)
-                start_dt_lookback = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                for _ in range(self.lookback_period_months):
-                    first_of_current_month = start_dt_lookback.replace(day=1)
-                    start_dt_lookback = first_of_current_month - timedelta(days=1)
-                    start_dt_lookback = start_dt_lookback.replace(day=1)
-                # Never stop short of the session itself: a session older than LOOKBACK_PERIOD
-                # would otherwise not be recognised as claimed and be submitted again.
-                session_lookback = (original_claim_dt.astimezone(timezone.utc)
-                                    - timedelta(days=CLAIM_DATE_MARGIN_DAYS)).replace(
-                                        hour=0, minute=0, second=0, microsecond=0)
-                start_dt_lookback = min(start_dt_lookback, session_lookback)
+                # --- 1. Check for duplicates and the safety limits ---
+                transactions, cached = self._get_transactions(original_claim_dt, allow_cache=attempt_num == 0)
+                reason = self._reason_not_to_submit(claim_data, original_claim_dt, transactions)
+                if reason:
+                    return reason
 
-                start_date_filter_api_str = start_dt_lookback.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
-                end_date_filter_api_str = now_utc.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
-                input_param_start_api_str = start_dt_lookback.strftime('%Y-%m-%d 00:00:00')
-                input_param_end_api_str = now_utc.strftime('%Y-%m-%d 23:59:59')
+                if not claim_data["total_price"] > 0:
+                    return False, (f"{Colors.WARNING}Claim submission failed: session {session_id} has no "
+                                   f"amount to claim.{Colors.ENDC}")
 
-                transactions_payload = {
-                    "versionInfo": {"moduleVersion": self.module_version, "apiVersion": self._get_api_version('transactions')},
-                    "viewName": "MainFlowMTC.Transactions",
-                    "screenData": {"variables": {
-                        "ShowSharePopup": False,
-                        "InputParameterString": f"{input_param_start_api_str}|{input_param_end_api_str}|0",
-                        "MaxRecords": self.max_transaction_records, "IsFirstLoad": True, "IsLoadMore": False,
-                        "PopupValues": {"IconClassName":"","Title":"","Content":"","ButtonText":"","ButtonEventPayload":"","AlternativeLinkText":"","AlternativeLinkPayload":"","SecondAlternativeText":"","SecondAlternativeLinkPayload":""},
-                        "IsShowNoClaimsPopup": False,
-                        "TransactionTypeIdCurrentFilter": "", "_transactionTypeIdCurrentFilterInDataFetchStatus": 1,
-                        "StartDateTimeCurrentFilter": start_date_filter_api_str, "_startDateTimeCurrentFilterInDataFetchStatus": 1,
-                        "EndDateTimeCurrentFilter": end_date_filter_api_str, "_endDateTimeCurrentFilterInDataFetchStatus": 1,
-                        "ForceRefreshList": 0, "_forceRefreshListInDataFetchStatus": 1
-                    }}
-                }
-                
-                logger.debug(f"Fetching transactions for duplicate check. Payload snippet: viewName='{transactions_payload['viewName']}'")
-                response = self.session.post(
-                    f"{self.base_url}/MultiTankcard/screenservices/OtmTrx_Transactions/Screen/Overview/DataActionGetTransactions",
-                    json=transactions_payload,
-                    headers={"Referer": f"{self.base_url}/MultiTankcard/Transactions"}
-                )
-                response.raise_for_status()
-                transactions_data = response.json()
+                if not invoice and load_invoice:
+                    invoice = load_invoice()
+                if not invoice:
+                    return False, f"{Colors.WARNING}No invoice found, skipping.{Colors.ENDC}"
 
-                if "exception" in transactions_data:
-                    api_exception_msg = transactions_data['exception'].get('message', str(transactions_data['exception']))
-                    logger.error(f"API error fetching transactions for duplicate check: {api_exception_msg}")
-                    return False, f"API error fetching transactions: {api_exception_msg}"
-
-                existing_transactions = transactions_data.get("data", {}).get("Transactions", {}).get("List", [])
-                logger.info(
-                    f"Checking {len(existing_transactions)} MTC transactions since "
-                    f"{start_dt_lookback.date()} for duplicates."
-                )
-                list_is_full = len(existing_transactions) >= self.max_transaction_records
-                if list_is_full:
-                    logger.warning(
-                        f"MTC returned the maximum of {self.max_transaction_records} transactions, so "
-                        f"older claims may be missing from the duplicate check. Sessions older than the "
-                        f"oldest returned transaction are not submitted. Raise MTC_MAX_RECORDS or lower "
-                        f"LOOKBACK_PERIOD."
-                    )
-                session_id = claim_data["chargeSessionId"]
-                for trx in existing_transactions:
-                    # Safely get both note fields and handle None types
-                    claim_note = str(trx.get("ClaimNote") or "")
-                    note = str(trx.get("Note") or "")
-                    
-                    # Check if the Tesla session ID exists anywhere in either field
-                    if session_id in claim_note or session_id in note:
-                        msg = (f"{Colors.WARNING}Duplicate claim found for session ID {session_id} "
-                               f"(Location: {claim_data['location']}). Skipping submission.{Colors.ENDC}")
-                        return True, msg
-
-                # A full list may have been cut off before this session's claim: the newest
-                # transactions come first, so only claims older than the oldest one can be missing.
-                if list_is_full:
-                    oldest = _oldest_transaction_date(existing_transactions)
-                    earliest_claim = original_claim_dt - timedelta(days=CLAIM_DATE_MARGIN_DAYS)
-                    if oldest is None or oldest > earliest_claim:
-                        oldest_text = oldest.date().isoformat() if oldest else "unknown"
-                        msg = (f"{Colors.WARNING}Not submitted automatically: session {session_id} "
-                               f"(Location: {claim_data['location']}) could not be checked for duplicates, "
-                               f"because MTC returned the maximum of {self.max_transaction_records} "
-                               f"transactions and the oldest is from {oldest_text}. Raise MTC_MAX_RECORDS "
-                               f"or lower LOOKBACK_PERIOD, or check MTC and submit by hand.{Colors.ENDC}")
-                        return False, msg
-
-                age_days = (now_utc - original_claim_dt.astimezone(timezone.utc)).days
-                if self.max_session_age_days and age_days > self.max_session_age_days:
-                    msg = (f"{Colors.WARNING}Not submitted automatically: session {session_id} "
-                           f"(Location: {claim_data['location']}) is {age_days} days old, more than "
-                           f"MAX_SESSION_AGE_DAYS={self.max_session_age_days}. Check MTC and submit by "
-                           f"hand if it was not claimed yet.{Colors.ENDC}")
-                    return False, msg
-
-                # --- 2. Submit the new claim if not a duplicate ---
-                if os.getenv("MODE", "").upper() == "DRY":
+                if not live:
                     msg = (f"{Colors.OKCYAN}[DRY RUN] Would submit claim: Location='{claim_data['location']}' ({claim_data.get('countryCode', 'N/A')}), "
                            f"Amount=€{claim_data['total_price']:.2f}, Date='{current_submission_dt.isoformat()}', "
                            f"MTC Country='{claim_data['countryId']}', SessionID='{claim_data['chargeSessionId']}'{Colors.ENDC}")
                     return True, msg
 
+                # Always decide on a fresh list right before a claim is really sent
+                if cached:
+                    transactions, _ = self._get_transactions(original_claim_dt, allow_cache=False)
+                    reason = self._reason_not_to_submit(claim_data, original_claim_dt, transactions)
+                    if reason:
+                        return reason
+
+                # --- 2. Submit the new claim ---
                 # Prepare DateTransaction in UTC 'Z' format with milliseconds for the API
                 utc_submission_dt = current_submission_dt.astimezone(timezone.utc)
                 date_transaction_for_api = utc_submission_dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
@@ -610,7 +680,7 @@ class MTCClient:
                         },
                         "Attachment": {
                             "MimeType": "", # Empty string, as per successful HAR
-                            "Binary": claim_data["invoice_jpeg_base64"]
+                            "Binary": invoice
                         }
                     }
                 }
@@ -623,39 +693,45 @@ class MTCClient:
                         json=claim_payload,
                         headers={"Referer": f"{self.base_url}/MultiTankcard/NewClaim"} # Critical: From successful HAR
                     )
-                except requests.exceptions.ReadTimeout:
-                    # The claim was sent but MTC did not answer: it may have been submitted, and
-                    # claims cannot be withdrawn, so never send it again in this run.
-                    msg = (f"{Colors.FAIL}Claim submission failed: MTC did not answer in time after the "
-                           f"claim for session {session_id} was sent, so it may have been submitted. "
+                    response.raise_for_status()
+                    data = response.json()["data"]
+                    submitted, error_message = data["Success"], data.get("ErrorMessage")
+                except Exception as e:
+                    if _never_sent(e):
+                        raise  # no connection was made, so trying again is safe
+                    # No clear answer: the claim may have been submitted, and claims cannot
+                    # be withdrawn, so never send it again in this run.
+                    status = getattr(getattr(e, "response", None), "status_code", None)
+                    msg = (f"{Colors.FAIL}Claim submission failed: MTC gave no clear answer "
+                           f"({f'HTTP {status}' if status else type(e).__name__}) after the claim for "
+                           f"session {session_id} was sent, so it may have been submitted. "
                            f"Check MTC before running again.{Colors.ENDC}")
                     return False, msg
-                response.raise_for_status()
-                result = response.json()
 
-                if result.get("data", {}).get("Success"):
+                if submitted:
                     msg = (f"{Colors.OKGREEN}Successfully submitted claim: Location='{claim_data['location']}', "
                            f"Amount=€{claim_data['total_price']:.2f}, Submitted Date='{date_transaction_for_api}'{Colors.ENDC}")
                     return True, msg
-                else:
-                    error_message = result.get("data", {}).get("ErrorMessage", "Unknown error during submission.")
-                    if self._is_daily_limit_error(error_message):
-                        logger.warning(
-                            f"Daily limit reached for date {current_submission_dt.date()}. Error: {error_message}"
-                        )
-                        if attempt_num < max_attempts - 1:
-                            current_submission_dt -= timedelta(days=1)
-                            logger.info(f"Retrying with new date: {current_submission_dt.date()}")
-                            time.sleep(1) # Brief pause
-                            continue # To the next iteration of the for loop (next attempt)
-                        else:
-                            final_msg = f"{Colors.FAIL}Failed after {max_attempts} attempts due to daily limit: {error_message}{Colors.ENDC}"
-                            return False, final_msg
-                    else: # Non-daily-limit error
-                        final_msg = f"{Colors.FAIL}Claim submission failed: {error_message} (Date tried: {current_submission_dt.isoformat()}){Colors.ENDC}"
-                        logger.debug(f"Full submission failure response: {result}")
-                        return False, final_msg
-            
+
+                error_message = error_message or "Unknown error during submission."
+                if self._is_daily_limit_error(error_message):
+                    logger.warning(
+                        f"Daily limit reached for date {current_submission_dt.date()}. Error: {error_message}"
+                    )
+                    if attempt_num < max_attempts - 1:
+                        current_submission_dt -= timedelta(days=1)
+                        logger.info(f"Retrying with new date: {current_submission_dt.date()}")
+                        time.sleep(1) # Brief pause
+                        continue # To the next iteration of the for loop (next attempt)
+                    final_msg = f"{Colors.FAIL}Failed after {max_attempts} attempts due to daily limit: {error_message}{Colors.ENDC}"
+                    return False, final_msg
+
+                final_msg = f"{Colors.FAIL}Claim submission failed: {error_message} (Date tried: {current_submission_dt.isoformat()}){Colors.ENDC}"
+                logger.debug(f"Full submission failure response: {data}")
+                return False, final_msg
+
+            except MTCError as e:
+                return False, str(e)
             except requests.exceptions.RequestException as e:
                 logger.error(f"HTTP error on submission attempt {attempt_num + 1} for date {current_submission_dt.date()}: {e}")
                 if e.response is not None:
@@ -667,79 +743,8 @@ class MTCClient:
                 logger.error(f"Unexpected error on submission attempt {attempt_num + 1} for date {current_submission_dt.date()}: {e}", exc_info=True)
                 if attempt_num == max_attempts - 1:
                     return False, f"Unexpected error on final submission attempt: {e}"
-                # For unexpected errors, we might not want to retry with a different date,
-                # but the loop structure will continue unless we explicitly return or break.
-                # For now, let it try again if it's not the last attempt.
+                # Nothing was sent yet at this point, so the next attempt cannot claim twice
 
         # If the loop completes all attempts without a successful submission or explicit return
         logger.error(f"Failed to submit claim for session ID '{claim_data['chargeSessionId']}' after {max_attempts} attempts.")
         return False, f"Failed to submit claim after {max_attempts} attempts."
-
-
-def test_mtc_client():
-    """
-    Test function for the MTCClient.
-    This function initializes the client, attempts login, and can be used
-    to test claim submission in DRY_RUN mode with dummy data.
-    """
-    # Configure basic logging for testing
-    # The main application (main.py) should configure logging for the whole app.
-    # This is just for standalone testing of MTCClient.
-    logging.basicConfig(
-        level=os.getenv('LOG_LEVEL', 'DEBUG'), # Use DEBUG for more detailed output during testing
-        format="%(asctime)s - %(levelname)s - %(name)s - %(funcName)s - %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout)]
-    )
-    logger.info("--- Starting MTCClient Test ---")
-
-    try:
-        client = MTCClient()
-
-        if client.csrf_token != INITIAL_CSRF_TOKEN and client.session.cookies.get("osVisitor"):
-            logger.info("Client initialized and login appears successful (dynamic CSRF token obtained).")
-
-            # Example: Test fetching transactions (as part of a dummy submission dry run)
-            # Ensure claim_data["datetime"] is a valid ISO 8601 string.
-            # Example: "2023-10-26T10:30:00+02:00" or "2023-10-26T08:30:00Z"
-            test_claim_datetime_aware = datetime.now(timezone.utc) - timedelta(days=30)
-
-
-            test_claim = {
-                "datetime": test_claim_datetime_aware.isoformat(),
-                "location": "Test Location Alpha, Netherlands",
-                "kwh_charged": 12.34,
-                "total_price": 5.67,
-                "currency": "EUR",
-                "invoice_jpeg_base64": "dummy_base64_string_for_testing_invoice_field_presence_only",
-                "chargeSessionId": f"test-session-{int(time.time())}" # Unique ID for each test run
-            }
-
-            original_mode = os.getenv("MODE")
-            logger.info(f"Current MODE from .env: {original_mode}")
-            logger.info("Setting MODE to DRY for this test submission...")
-            os.environ["MODE"] = "DRY" # Force DRY RUN for this test
-            
-            success, message = client.submit_reimbursement(test_claim)
-            logger.info(f"Test reimbursement submission (DRY RUN) result: Success={success}, Message='{message}'")
-            
-            # Restore original MODE if it was set
-            if original_mode is not None:
-                os.environ["MODE"] = original_mode
-            else:
-                del os.environ["MODE"] # Clean up if it wasn't originally set
-            logger.info(f"Restored MODE to: {os.getenv('MODE')}")
-
-        else:
-            logger.error(
-                "MTCClient login may have failed during initialization (CSRF token is initial or osVisitor cookie missing)."
-            )
-
-    except Exception as e:
-        logger.error(f"An error occurred during test_mtc_client: {e}", exc_info=True)
-    logger.info("--- Finished MTCClient Test ---")
-
-
-if __name__ == "__main__":
-    # This allows MTC.py to be run directly for testing the MTCClient.
-    # The main application logic is in main.py.
-    test_mtc_client()
