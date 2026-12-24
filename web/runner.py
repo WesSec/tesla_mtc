@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +37,8 @@ RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.environ.get("RUNNER_APP_DIR", os.path.dirname(RUNNER_DIR))
 RUN_CMD = (shlex.split(os.environ["RUNNER_CMD"], posix=os.name != "nt")
            if os.environ.get("RUNNER_CMD") else [sys.executable, "-u", "main.py"])
+REFRESH_CMD = [sys.executable, "-u", os.path.join(os.path.dirname(RUNNER_DIR), "tesla_refresh.py")]
+REFRESH_CHECK_SECONDS = 6 * 3600  # tesla_refresh.py itself decides whether a refresh is due
 PORT = int(os.environ.get("RUNNER_PORT", "8080"))
 TOKEN = os.environ.get("RUNNER_TOKEN", "")
 # Submitting for real stays off until the user explicitly enables it
@@ -69,6 +72,9 @@ def default_sessions():
 state = {"running": False, "mode": None, "sessions": None, "started": None,
          "finished": None, "exit_code": None, "log": []}
 lock = threading.Lock()
+# Held by whatever uses the Tesla token: two refreshes at once could each invalidate the other's token
+token_lock = threading.Lock()
+token_state = {"status": None}  # None (not checked yet), "ok", "failed" or "rejected"
 
 
 def now():
@@ -125,12 +131,44 @@ def run_script(mode, sessions):
         state.update(running=False, exit_code=code, finished=now())
 
 
+def refresh_token():
+    """Lets tesla_refresh.py refresh the Tesla token if that is due. The caller holds token_lock."""
+    try:
+        proc = subprocess.run(REFRESH_CMD, cwd=APP_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                              timeout=180)
+        print(proc.stdout, end="", flush=True)
+        status = {0: "ok", 2: "rejected"}.get(proc.returncode, "failed")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"Tesla token not refreshed: {type(e).__name__}", flush=True)
+        status = "failed"
+    token_state["status"] = status
+
+
+def keep_token_fresh():
+    while True:
+        # A run refreshes the token itself, so there is no need to wait for one
+        if token_lock.acquire(blocking=False):
+            try:
+                refresh_token()
+            finally:
+                token_lock.release()
+        time.sleep(REFRESH_CHECK_SECONDS)
+
+
+def run_with_token(mode, sessions):
+    with token_lock:
+        run_script(mode, sessions)
+        if token_state["status"] in ("failed", "rejected"):
+            refresh_token()  # clears the warning if this run could refresh the token
+
+
 def start_run(mode, sessions):
     with lock:
         if state["running"]:
             return False
         state["running"] = True
-    threading.Thread(target=run_script, args=(mode, sessions), daemon=True).start()
+    threading.Thread(target=run_with_token, args=(mode, sessions), daemon=True).start()
     return True
 
 
@@ -142,6 +180,11 @@ TEXT = {
         "dry": "Test run", "live": "Submit claims", "live_now": "Submit now",
         "hint": "A test run shows what would be submitted, without sending anything to MTC.",
         "pick_label": "Recent charging sessions to check",
+        "token_rejected_title": "Tesla login has expired",
+        "token_rejected_text": "Create a new refresh token, put it in <code>TESLA_REFRESH_TOKEN</code> in "
+                               "<code>.env</code> and recreate the container.",
+        "token_failed_title": "Tesla token could not be refreshed",
+        "token_failed_text": "It is tried again automatically. See the container log if this message stays.",
         "scope": "last {n} sessions", "scope_one": "last session",
         "chip_DRY": "TEST", "chip_LIVE": "LIVE",
         "running": "Running",
@@ -203,6 +246,12 @@ TEXT = {
         "hint": "Een proefrun laat zien wat er ingediend zou worden, "
                 "zonder iets naar MTC te sturen.",
         "pick_label": "Aantal recente laadsessies om te controleren",
+        "token_rejected_title": "Tesla-login is verlopen",
+        "token_rejected_text": "Maak een nieuwe refresh token, zet die in <code>.env</code> achter "
+                               "<code>TESLA_REFRESH_TOKEN</code> en maak de container opnieuw aan.",
+        "token_failed_title": "Tesla-token kon niet worden ververst",
+        "token_failed_text": "Dit wordt automatisch opnieuw geprobeerd. Blijft deze melding staan, "
+                             "kijk dan in de containerlog.",
         "scope": "laatste {n} sessies", "scope_one": "laatste sessie",
         "chip_DRY": "PROEF", "chip_LIVE": "LIVE",
         "running": "Bezig",
@@ -631,6 +680,11 @@ def render(snap, lang, picked):
                     f'<ol>{f("live_steps")}</ol></details>')
                  + '</form>')
 
+    if token_state["status"] in ("failed", "rejected"):
+        key = "token_" + token_state["status"]
+        parts.append(f'<div class="card banner err"><span class="icon">🔑</span><div>'
+                     f'<b>{f(key + "_title")}</b>{f(key + "_text")}</div></div>')
+
     if running:
         done, total = parsed["progress"] or (0, 0)
         pct = int(done / total * 100) if total else 5
@@ -806,7 +860,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/status":
             snap = self._snapshot()
             return self._send(200, json.dumps(dict(summary(snap, parse_log(snap["log"])),
-                                                   allow_live=ALLOW_LIVE)),
+                                                   allow_live=ALLOW_LIVE,
+                                                   tesla_token=token_state["status"])),
                               "application/json")
         if url.path == "/logo/mtc":
             path = mtc_logo_file()
@@ -871,4 +926,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     print(f"tesla_mtc web runner listening on port {PORT} "
           f"(submitting {'enabled' if ALLOW_LIVE else 'disabled, test runs only'})", flush=True)
+    threading.Thread(target=keep_token_fresh, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

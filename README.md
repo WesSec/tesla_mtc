@@ -96,7 +96,16 @@ This tool automatically skips charging sessions billed in currencies other than 
 
 ## Getting Your Tesla Refresh Token
 
-https://tesla-info.com/tesla-token.php
+Use [tesla_auth](https://github.com/adriankumpf/tesla_auth) (open-source desktop app), or
+https://tesla-info.com/tesla-token.php.
+
+Normally you do this once: when Tesla replaces the refresh token, the newest one is saved in
+`data/tesla_token.json` (change the location with `TESLA_TOKEN_FILE`) and used by the next run.
+The web interface also refreshes the token when it was not used for `TESLA_REFRESH_DAYS` days
+(default: 7, `0` switches this off). Without the web interface, schedule `python tesla_refresh.py` daily.
+In Docker, keep `/app/data` on a volume, as in `docker-compose.example.yml`. The file is as secret as
+your `.env`. If Tesla rejects the token anyway, for example after a password change, put a new one in
+`TESLA_REFRESH_TOKEN`; it takes precedence over the saved one.
 
 ## Features
 

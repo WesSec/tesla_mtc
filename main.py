@@ -6,6 +6,7 @@ import uuid
 from pdf2image import convert_from_bytes
 import logging
 import time
+import token_store
 from MTC import MTCClient
 from util import Colors, HTTP_TIMEOUT
 from version import __version__
@@ -145,7 +146,8 @@ query getChargingHistoryV2($pageNumber: Int!, $sortBy: String, $sortOrder: SortB
 class TeslaAuth:
     def __init__(self):
         self.auth_url = os.getenv('TESLA_AUTH_URL', 'https://auth.tesla.com/oauth2/v3')
-        self.refresh_token = os.getenv('TESLA_REFRESH_TOKEN')
+        self.env_refresh_token = os.getenv('TESLA_REFRESH_TOKEN')
+        self.refresh_token = token_store.load(self.env_refresh_token)
         self.client_id = os.getenv('TESLA_CLIENT_ID', 'ownerapi')
         self.scope = "openid offline_access vehicle_device_data vehicle_cmds vehicle_charging_cmds"
         
@@ -162,14 +164,22 @@ class TeslaAuth:
             response = requests.post(
                 f"{self.auth_url}/token",
                 data=data,
-                timeout=HTTP_TIMEOUT
+                timeout=HTTP_TIMEOUT,
+                allow_redirects=False  # never pass the refresh token on to another address
             )
+            if response.status_code == 401:
+                logging.error("Tesla rejected the refresh token (expired or revoked). "
+                              "Create a new one, put it in TESLA_REFRESH_TOKEN and recreate the container.")
             response.raise_for_status()
             
             tokens = response.json()
+            access_token = tokens['access_token']  # an answer without one is not a refresh: save nothing
+            # Tesla may replace the refresh token; keep the newest one for the next refresh and the next run
+            self.refresh_token = tokens.get('refresh_token') or self.refresh_token
+            token_store.save(self.env_refresh_token, self.refresh_token)
             return {
-                'access_token': tokens['access_token'],
-                'refresh_token': tokens.get('refresh_token', self.refresh_token),  # Some responses might not include a new refresh token
+                'access_token': access_token,
+                'refresh_token': self.refresh_token,
                 'expires_in': tokens['expires_in']
             }
         except requests.exceptions.RequestException as e:

@@ -340,6 +340,39 @@ def test_run_timeout_setting(monkeypatch, value, expected):
     assert runner.run_timeout() == expected
 
 
+# --- Keeping the Tesla token fresh -----------------------------------------------------
+
+@pytest.mark.parametrize("code, expected", [(0, "ok"), (1, "failed"), (2, "rejected")])
+def test_token_status(monkeypatch, server, tmp_path, code, expected):
+    monkeypatch.setattr(runner, "token_state", {"status": None})
+    monkeypatch.setattr(runner, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "REFRESH_CMD", [sys.executable, "-c", f"raise SystemExit({code})"])
+
+    runner.refresh_token()
+
+    assert json.loads(call(server, "GET", "/status")[2])["tesla_token"] == expected
+    page = call(server, "GET", "/?lang=nl")[2].decode()
+    assert ("Tesla-login is verlopen" in page) == (expected == "rejected")
+    assert ("kon niet worden ververst" in page) == (expected == "failed")
+
+
+def test_run_waits_for_a_refresh_and_clears_the_warning(fresh_state, monkeypatch):
+    monkeypatch.setattr(runner, "token_state", {"status": "rejected"})
+    monkeypatch.setattr(runner, "RUN_CMD", [sys.executable, "-c", "print('run')"])
+    monkeypatch.setattr(runner, "REFRESH_CMD", [sys.executable, "-c", ""])
+
+    with runner.token_lock:  # a refresh is busy
+        assert runner.start_run("DRY", 1)
+        time.sleep(0.2)
+        assert runner.state["log"] == []
+    deadline = time.monotonic() + 10
+    while runner.token_state["status"] != "ok" and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert runner.state["log"] == ["run"]
+    assert runner.token_state["status"] == "ok"
+
+
 # --- Docker HEALTHCHECK ---------------------------------------------------------------
 
 def test_healthcheck(server, monkeypatch):

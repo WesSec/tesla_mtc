@@ -19,7 +19,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN useradd --create-home --uid 1000 tesla_mtc
+# data/ holds the newest Tesla refresh token; a named volume mounted here inherits this owner
+RUN useradd --create-home --uid 1000 tesla_mtc \
+ && install -d -o tesla_mtc -g tesla_mtc -m 700 data
 USER tesla_mtc
 
 EXPOSE 8080

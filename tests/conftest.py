@@ -17,16 +17,17 @@ import MTC  # noqa: E402  (must come after the load_dotenv patch)
 ENV_VARS = (
     "MODE", "MAX_SESSIONS", "MAX_SESSION_AGE_DAYS", "MTC_MAX_RECORDS", "LOOKBACK_PERIOD",
     "UNKNOWN_COUNTRY_ACTION", "IBAN", "MTC_USERNAME", "MTC_PASSWORD", "TESLA_VIN",
-    "TESLA_REFRESH_TOKEN", "LOG_LEVEL", "RUNNER_TOKEN", "RUNNER_ALLOW_LIVE",
+    "TESLA_REFRESH_TOKEN", "TESLA_TOKEN_FILE", "TESLA_REFRESH_DAYS", "LOG_LEVEL", "RUNNER_TOKEN", "RUNNER_ALLOW_LIVE",
 )
 
 TZ_NL = timezone(timedelta(hours=2))
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
+def clean_env(monkeypatch, tmp_path):
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TESLA_TOKEN_FILE", str(tmp_path / "data" / "tesla_token.json"))
     monkeypatch.setenv("MTC_USERNAME", "test-user")
     monkeypatch.setenv("MTC_PASSWORD", "test-password")
     monkeypatch.setenv("IBAN", "NL00TEST0123456789")
