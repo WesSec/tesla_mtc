@@ -6,6 +6,17 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Checking and submitting claims failed with `404 Client Error` for
+  `OtmTrx_Transactions.Screen.Overview.mvc.js`, because MTC renamed its transactions screen to
+  `Overview_NEW` on 2026-12-30.
+
+### Changed
+- When MTC renames this screen again, the new name is looked up in MTC's own list of scripts. If that
+  does not give exactly one screen, the run stops with a clear message.
+- Nothing is submitted when MTC's answer has no transactions list, or its transactions have no
+  `ClaimNote` field. A missing list used to count as "not claimed yet".
+
 ## [1.3.0] - 2026-12-25
 
 ### Added
