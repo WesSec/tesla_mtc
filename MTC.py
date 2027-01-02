@@ -44,15 +44,16 @@ API_PATTERNS: Dict[str, Tuple[str, str]] = {
         'AppLogin", "screenservices/OtmAcc_Account/ActionAppLogin", "([^"]+)"',
         "OtmAcc_Account.controller.js",
     ),
-    "transactions": (
-        'DataActionGetTransactions", "screenservices/OtmTrx_Transactions/Screen/Overview/DataActionGetTransactions", "([^"]+)"',
-        "OtmTrx_Transactions.Screen.Overview.mvc.js",
-    ),
     "submit": (
         'Claim_Create", "screenservices/OtmTrx_Transactions/Claim/ClaimForm/ActionClaim_Create", "([^"]+)"',
         "OtmTrx_Transactions.Claim.ClaimForm.mvc.js",
     ),
 }
+
+# MTC's screen that lists the transactions. MTC renamed it from Overview on 2026-12-30. When it
+# is renamed again, MTCClient looks the new name up in MTC's own list of scripts.
+TRANSACTIONS_SCREEN: str = "Overview_NEW"
+TRANSACTIONS_SCRIPT_PATTERN: str = r"/MultiTankcard/scripts/OtmTrx_Transactions\.Screen\.(\w+)\.mvc\.js"
 
 # Initial CSRF token used for pre-login requests.
 # This value was observed during the initial handshake with the MTC system
@@ -157,6 +158,7 @@ class MTCClient:
 
         self.session: requests.Session = self._initialize_session_headers()
         self._api_versions: Dict[str, str] = {}
+        self.transactions_screen: str = TRANSACTIONS_SCREEN
         self.module_version: str = ""
         self.visit_id: str = ""
         self.visitor_id: str = ""
@@ -240,8 +242,8 @@ class MTCClient:
         Fetched versions are cached in `self._api_versions` to prevent redundant requests.
 
         Args:
-            endpoint_key: A key (e.g., 'login', 'submit') corresponding to an entry
-                          in the `API_PATTERNS` dictionary.
+            endpoint_key: 'transactions', or a key (e.g., 'login', 'submit') corresponding
+                          to an entry in the `API_PATTERNS` dictionary.
 
         Returns:
             The API version string for the specified endpoint.
@@ -249,9 +251,14 @@ class MTCClient:
         Raises:
             ValueError: If the `endpoint_key` is not defined in `API_PATTERNS` or
                         if the API version pattern cannot be found in the JS file.
+            MTCError: If MTC's transactions screen cannot be found.
             requests.exceptions.RequestException: If fetching the JavaScript file fails.
         """
         if endpoint_key in self._api_versions:
+            return self._api_versions[endpoint_key]
+
+        if endpoint_key == "transactions":
+            self._api_versions[endpoint_key] = self._find_transactions_api_version()
             return self._api_versions[endpoint_key]
 
         if endpoint_key not in API_PATTERNS:
@@ -287,6 +294,64 @@ class MTCClient:
         self._api_versions[endpoint_key] = api_version
         logger.debug(f"Fetched and cached API version for '{endpoint_key}': {api_version}")
         return api_version
+
+    @property
+    def transactions_url(self) -> str:
+        """Where the transactions are fetched. Call _get_api_version('transactions') first: that
+        finds the current name of the screen."""
+        return (f"{self.base_url}/MultiTankcard/screenservices/OtmTrx_Transactions/Screen/"
+                f"{self.transactions_screen}/DataActionGetTransactions")
+
+    def _transactions_version_of(self, screen: str) -> Optional[str]:
+        """The API version of DataActionGetTransactions on this screen, or None if MTC has no such
+        screen or it does not list transactions. Other HTTP errors are raised."""
+        response = self.session.get(
+            f"{self.base_url}/MultiTankcard/scripts/OtmTrx_Transactions.Screen.{screen}.mvc.js",
+            headers={"Accept": "*/*", "Sec-Fetch-Mode": "no-cors",
+                     "Referer": f"{self.base_url}/MultiTankcard/"},
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        match = re.search(
+            'DataActionGetTransactions", "screenservices/OtmTrx_Transactions/Screen/'
+            + re.escape(screen) + '/DataActionGetTransactions", "([^"]+)"', response.text)
+        return match.group(1) if match else None
+
+    def _find_transactions_api_version(self) -> str:
+        """
+        The API version of the transactions list. If MTC renamed the screen, its new name is looked
+        up in MTC's list of scripts and kept in `transactions_screen`.
+
+        Raises:
+            MTCError: If not exactly one screen lists transactions. Nothing is guessed, because
+                      the duplicate check depends on this list.
+            requests.exceptions.RequestException: For network or HTTP errors.
+        """
+        version = self._transactions_version_of(self.transactions_screen)
+        if version:
+            return version
+
+        response = self.session.get(f"{self.base_url}/MultiTankcard/moduleservices/moduleinfo")
+        response.raise_for_status()
+        screens = sorted(set(re.findall(TRANSACTIONS_SCRIPT_PATTERN, response.text))
+                         - {self.transactions_screen})
+        found = {}
+        for screen in screens:
+            version = self._transactions_version_of(screen)
+            if version:
+                found[screen] = version
+        if len(found) != 1:
+            raise MTCError(
+                f"MTC changed its website: the transactions screen '{self.transactions_screen}' is gone and "
+                f"{'several screens' if found else 'no other screen'} could replace it"
+                f"{' (' + ', '.join(found) + ')' if found else ''}. Nothing was submitted; "
+                f"tesla_mtc needs an update.")
+        [(screen, version)] = found.items()
+        logger.warning(f"MTC renamed its transactions screen from '{self.transactions_screen}' to '{screen}'; "
+                       f"using the new name.")
+        self.transactions_screen = screen
+        return version
 
     def _first_request(self, url: str) -> requests.Response:
         """
@@ -464,7 +529,7 @@ class MTCClient:
             Tuple (list, bool): the transactions, newest first, and whether they came from the cache.
 
         Raises:
-            MTCError: If MTC answers with an error.
+            MTCError: If MTC answers with an error, or with a list that cannot be checked for duplicates.
             requests.exceptions.RequestException: For network or HTTP errors.
         """
         now_utc = datetime.now(timezone.utc)
@@ -506,7 +571,7 @@ class MTCClient:
 
         logger.debug(f"Fetching transactions for duplicate check. Payload snippet: viewName='{transactions_payload['viewName']}'")
         response = self.session.post(
-            f"{self.base_url}/MultiTankcard/screenservices/OtmTrx_Transactions/Screen/Overview/DataActionGetTransactions",
+            self.transactions_url,
             json=transactions_payload,
             headers={"Referer": f"{self.base_url}/MultiTankcard/Transactions"}
         )
@@ -518,7 +583,17 @@ class MTCClient:
             logger.error(f"API error fetching transactions for duplicate check: {api_exception_msg}")
             raise MTCError(f"API error fetching transactions: {api_exception_msg}")
 
-        transactions = transactions_data.get("data", {}).get("Transactions", {}).get("List", [])
+        # An unknown answer must never look like "not claimed yet": claims cannot be withdrawn
+        try:
+            transactions = transactions_data["data"]["Transactions"]["List"]
+        except (KeyError, TypeError):
+            transactions = None
+        if not isinstance(transactions, list):
+            raise MTCError("MTC's answer has no transactions list, so duplicates cannot be checked. "
+                           "Nothing was submitted; tesla_mtc may need an update.")
+        if transactions and not any("ClaimNote" in trx for trx in transactions):
+            raise MTCError("MTC's transactions have no ClaimNote field, so duplicates cannot be checked. "
+                           "Nothing was submitted; tesla_mtc may need an update.")
         logger.info(
             f"Checking {len(transactions)} MTC transactions since "
             f"{start_dt_lookback.date()} for duplicates."
