@@ -6,6 +6,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.3.1] - 2027-01-02
+
 ### Fixed
 - Checking and submitting claims failed with `404 Client Error` for
   `OtmTrx_Transactions.Screen.Overview.mvc.js`, because MTC renamed its transactions screen to
@@ -143,6 +145,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 Baseline: the state of the project when maintenance moved to @Jochemp88
 (commit `0df93ae`).
 
+[1.3.1]: https://github.com/WesSec/tesla_mtc/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/WesSec/tesla_mtc/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/WesSec/tesla_mtc/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/WesSec/tesla_mtc/compare/v1.1.1...v1.2.0
